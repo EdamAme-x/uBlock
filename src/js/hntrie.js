@@ -183,6 +183,20 @@ class HNTrieContainer {
         return this;
     }
 
+    setNeedleRange(haystack, beg, end) {
+        const buf = this.buf;
+        let n = end - beg;
+        if ( n > 255 ) {
+            n = 255;
+        }
+        buf[255] = n;
+        for ( let i = 0; i < n; i++ ) {
+            buf[i] = haystack.charCodeAt(beg + i);
+        }
+        this.needle = '';
+        return this;
+    }
+
     matchesJS(iroot) {
         const buf32 = this.buf32;
         const buf8 = this.buf;
