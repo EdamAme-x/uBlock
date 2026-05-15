@@ -346,9 +346,35 @@ const restrSeparator = '(?:[^%.0-9a-z_-]|$)';
 
 // https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Regular_Expressions
 const reEscape = /[.*+?^${}()|[\]\\]/g;
+const reEscapeChar = /[.*+?^${}()|[\]\\]/;
+const regexTokenStartBoundary = '(?:^|[^0-9%a-z])';
+const regexTokenEndBoundary = '(?=[^0-9%a-z]|$)';
 
 // Convert a plain string (devoid of special characters) into a regex.
 const restrFromPlainPattern = s => s.replace(reEscape, '\\$&');
+
+const restrFromPlainPatternWithTokenBounds = (s, tokenBeg) => {
+    const token = /^[%0-9A-Za-z]+/.exec(s.slice(tokenBeg));
+    if ( token === null ) { return; }
+    const out = [];
+    for ( let i = 0; i < s.length; ) {
+        if ( i === tokenBeg ) {
+            if ( i === 0 ) {
+                out.push(regexTokenStartBoundary);
+            }
+            out.push(s.slice(i, i + token[0].length).replace(reEscape, '\\$&'));
+            i += token[0].length;
+            if ( token[0].length < MAX_TOKEN_LENGTH && i === s.length ) {
+                out.push(regexTokenEndBoundary);
+            }
+            continue;
+        }
+        const c = s.charAt(i);
+        out.push(reEscapeChar.test(c) ? '\\' + c : c);
+        i += 1;
+    }
+    return out.join('');
+};
 
 const restrFromGenericPattern = function(s, anchor = 0) {
     let reStr = s.replace(restrFromGenericPattern.rePlainChars, '\\$&')
@@ -375,6 +401,770 @@ restrFromGenericPattern.reDanglingAsterisks = /^\*+|\*+$/g;
 restrFromGenericPattern.reAsterisks = /\*+/g;
 restrFromGenericPattern.restrHostnameAnchor1 = '^[^:]+://(?:[^/]+\\.)?';
 restrFromGenericPattern.restrHostnameAnchor2 = '^[^:]+://(?:[^/]+)?';
+
+const restrFromGenericPatternWithTokenBounds = (s, anchor, tokenDetails) => {
+    s = s.replace(restrFromGenericPattern.reDanglingAsterisks, '');
+    const { token, index: tokenBeg } = tokenDetails;
+    if ( token === '' ) { return; }
+    const out = [];
+    if ( anchor & 0b100 ) {
+        out.push(s.startsWith('.')
+            ? restrFromGenericPattern.restrHostnameAnchor2
+            : restrFromGenericPattern.restrHostnameAnchor1);
+    } else if ( anchor & 0b010 ) {
+        out.push('^');
+    }
+    for ( let i = 0; i < s.length; ) {
+        if ( i === tokenBeg ) {
+            if ( i === 0 ) {
+                out.push(regexTokenStartBoundary);
+            }
+            out.push(s.slice(i, i + token.length).replace(reEscape, '\\$&'));
+            i += token.length;
+            if ( token.length < MAX_TOKEN_LENGTH && i === s.length ) {
+                out.push(regexTokenEndBoundary);
+            }
+            continue;
+        }
+        const c = s.charAt(i);
+        if ( c === '*' ) {
+            do {
+                i += 1;
+            } while ( s.charAt(i) === '*' );
+            out.push('.*?');
+            continue;
+        }
+        if ( c === '^' ) {
+            out.push(restrSeparator);
+        } else {
+            out.push(reEscapeChar.test(c) ? '\\' + c : c);
+        }
+        i += 1;
+    }
+    if ( anchor & 0b001 ) {
+        out.push('$');
+    }
+    return out.join('');
+};
+
+/******************************************************************************/
+
+class RegexTrieNode {
+    constructor() {
+        this.hit = false;
+        this.next = new Map();
+    }
+}
+
+class PrefixTrieNode {
+    constructor() {
+        this.hit = false;
+        this.next = new Map();
+    }
+}
+
+class HostTrieNode {
+    constructor() {
+        this.allPath = false;
+        this.pathTrie = undefined;
+        this.next = new Map();
+    }
+}
+
+const mergedRegexMaxSourceLength = 128 * 1024;
+
+const regexSourceIsUnsafeAtomChar = c => {
+    switch ( c ) {
+    case 0x24: // $
+    case 0x28: // (
+    case 0x29: // )
+    case 0x2A: // *
+    case 0x2B: // +
+    case 0x2E: // .
+    case 0x3F: // ?
+    case 0x5B: // [
+    case 0x5D: // ]
+    case 0x5E: // ^
+    case 0x7B: // {
+    case 0x7C: // |
+    case 0x7D: // }
+        return true;
+    default:
+        return false;
+    }
+};
+
+const regexSourceToAtoms = source => {
+    const out = [];
+    for ( let i = 0; i < source.length; ) {
+        if ( source.startsWith(regexTokenStartBoundary, i) ) {
+            out.push(regexTokenStartBoundary);
+            i += regexTokenStartBoundary.length;
+            continue;
+        }
+        if ( source.startsWith(regexTokenEndBoundary, i) ) {
+            out.push(regexTokenEndBoundary);
+            i += regexTokenEndBoundary.length;
+            continue;
+        }
+        if ( source.startsWith('.*?', i) ) {
+            out.push('.*?');
+            i += 3;
+            continue;
+        }
+        if ( source.startsWith(restrSeparator, i) ) {
+            out.push(restrSeparator);
+            i += restrSeparator.length;
+            continue;
+        }
+        if ( source.charCodeAt(i) === 0x5C /* \ */ ) {
+            out.push(source.slice(i, i + 2));
+            i += 2;
+            continue;
+        }
+        if ( regexSourceIsUnsafeAtomChar(source.charCodeAt(i)) ) {
+            return;
+        }
+        out.push(source.charAt(i));
+        i += 1;
+    }
+    return out;
+};
+
+const regexTrieAdd = (root, atoms) => {
+    let node = root;
+    for ( const atom of atoms ) {
+        let next = node.next.get(atom);
+        if ( next === undefined ) {
+            next = new RegexTrieNode();
+            node.next.set(atom, next);
+        }
+        node = next;
+    }
+    node.hit = true;
+};
+
+const regexAtomToCharClassChar = atom => {
+    let c;
+    if ( atom.length === 1 ) {
+        c = atom;
+    } else if (
+        atom.length === 2 &&
+        atom.charCodeAt(0) === 0x5C /* \ */ &&
+        /^[$()*+./?[\\\]^{|}-]$/.test(atom.charAt(1))
+    ) {
+        c = atom.charAt(1);
+    } else {
+        return;
+    }
+    switch ( c.charCodeAt(0) ) {
+    case 0x2D: // -
+    case 0x5B: // [
+    case 0x5C: // \
+    case 0x5D: // ]
+    case 0x5E: // ^
+        return '\\' + c;
+    default:
+        return c;
+    }
+};
+
+const regexCharClassFromAtoms = atoms => {
+    if ( atoms.length < 2 ) { return; }
+    const chars = [];
+    for ( const atom of atoms ) {
+        const c = regexAtomToCharClassChar(atom);
+        if ( c === undefined ) { return; }
+        chars.push(c);
+    }
+    const ranges = [];
+    const sorted = Array.from(new Set(chars)).sort((a, b) =>
+        a.charCodeAt(0) - b.charCodeAt(0)
+    );
+    for ( let i = 0; i < sorted.length; i++ ) {
+        const beg = sorted[i];
+        let end = beg;
+        const begCode = beg.charCodeAt(0);
+        if (
+            (begCode >= 0x30 && begCode <= 0x39) ||
+            (begCode >= 0x41 && begCode <= 0x5A) ||
+            (begCode >= 0x61 && begCode <= 0x7A)
+        ) {
+            for (;;) {
+                const next = sorted[i+1];
+                if ( next === undefined ) { break; }
+                const nextCode = next.charCodeAt(0);
+                if ( nextCode !== end.charCodeAt(0) + 1 ) { break; }
+                end = next;
+                i += 1;
+            }
+        }
+        if ( end !== beg && end.charCodeAt(0) >= begCode + 2 ) {
+            ranges.push(`${beg}-${end}`);
+        } else if ( end !== beg ) {
+            ranges.push(beg, end);
+        } else {
+            ranges.push(beg);
+        }
+    }
+    return `[${ranges.join('')}]`;
+};
+
+const regexAtomGroupToSource = atoms => {
+    if ( atoms.length === 1 ) { return atoms[0]; }
+    return regexCharClassFromAtoms(atoms) || `(?:${atoms.join('|')})`;
+};
+
+const regexTrieToSource = node => {
+    const suffixToAtoms = new Map();
+    for ( const [ atom, child ] of node.next ) {
+        const suffix = regexTrieToSource(child);
+        let atoms = suffixToAtoms.get(suffix);
+        if ( atoms === undefined ) {
+            atoms = [];
+            suffixToAtoms.set(suffix, atoms);
+        }
+        atoms.push(atom);
+    }
+    const branches = [];
+    for ( const [ suffix, atoms ] of suffixToAtoms ) {
+        branches.push(regexAtomGroupToSource(atoms) + suffix);
+    }
+    if ( node.hit ) {
+        branches.push('');
+    }
+    if ( branches.length === 0 ) { return ''; }
+    if ( branches.length === 1 ) { return branches[0]; }
+    return `(?:${branches.join('|')})`;
+};
+
+const mergedRegexFromSourceList = sources => {
+    const root = new RegexTrieNode();
+    const rawSources = [];
+    let mergeableCount = 0;
+    for ( const source of sources ) {
+        const atoms = regexSourceToAtoms(source);
+        if ( atoms === undefined ) {
+            rawSources.push(source);
+            continue;
+        }
+        regexTrieAdd(root, atoms);
+        mergeableCount += 1;
+    }
+    const out = [];
+    if ( mergeableCount !== 0 ) {
+        out.push(regexTrieToSource(root));
+    }
+    out.push(...rawSources);
+    if ( out.length === 0 ) { return ''; }
+    if ( out.length === 1 ) { return out[0]; }
+    return `(?:${out.join('|')})`;
+};
+
+const regexesFromSourceList = sources => {
+    if ( sources.length === 0 ) {
+        return { regexes: [], sourceLength: 0 };
+    }
+    const trySources = [];
+    const mergedSource = mergedRegexFromSourceList(sources);
+    if (
+        mergedSource !== undefined &&
+        mergedSource.length <= mergedRegexMaxSourceLength
+    ) {
+        trySources.push(mergedSource);
+    }
+    const plainSource = sources.join('|');
+    if ( plainSource.length <= mergedRegexMaxSourceLength ) {
+        trySources.push(plainSource);
+    }
+    for ( const source of trySources ) {
+        try {
+            return {
+                regexes: [ new RegExp(source, 'i') ],
+                sourceLength: source.length,
+            };
+        } catch {
+        }
+    }
+    if ( sources.length === 1 ) {
+        return {
+            regexes: [ new RegExp(sources[0], 'i') ],
+            sourceLength: sources[0].length,
+        };
+    }
+    const pivot = sources.length >>> 1;
+    const left = regexesFromSourceList(sources.slice(0, pivot));
+    const right = regexesFromSourceList(sources.slice(pivot));
+    return {
+        regexes: left.regexes.concat(right.regexes),
+        sourceLength: left.sourceLength + right.sourceLength,
+    };
+};
+
+const prefixTrieAdd = (root, pattern) => {
+    let node = root;
+    for ( let i = 0; i < pattern.length; i++ ) {
+        const c = pattern.charCodeAt(i);
+        let next = node.next.get(c);
+        if ( next === undefined ) {
+            next = new PrefixTrieNode();
+            node.next.set(c, next);
+        }
+        node = next;
+    }
+    node.hit = true;
+};
+
+const prefixTrieMatchURL = (root, url, beg) => {
+    if ( root === undefined ) { return false; }
+    let node = root;
+    for ( let i = beg; i < url.length; i++ ) {
+        node = node.next.get(url.charCodeAt(i));
+        if ( node === undefined ) { return false; }
+        if ( node.hit ) { return true; }
+    }
+    return node.hit;
+};
+
+const hostTrieAddPath = (node, path) => {
+    if ( path === '/' ) {
+        node.allPath = true;
+        return;
+    }
+    if ( node.pathTrie === undefined ) {
+        node.pathTrie = new PrefixTrieNode();
+    }
+    prefixTrieAdd(node.pathTrie, path);
+};
+
+const hostTrieAdd = (root, host, path, reverse = false) => {
+    let node = root;
+    const beg = reverse ? host.length - 1 : 0;
+    const end = reverse ? -1 : host.length;
+    const step = reverse ? -1 : 1;
+    for ( let i = beg; i !== end; i += step ) {
+        const c = host.charCodeAt(i);
+        let next = node.next.get(c);
+        if ( next === undefined ) {
+            next = new HostTrieNode();
+            node.next.set(c, next);
+        }
+        node = next;
+    }
+    hostTrieAddPath(node, path);
+};
+
+const hnTrieFromHostnames = hostnames => {
+    return hostnames.length !== 0
+        ? destHNTrieContainer.createTrieFromIterable(hostnames)
+        : 0;
+};
+
+const hnTrieMatchAll = (pretest, url, hostBeg, hostEnd, pathBeg) => {
+    if ( pathBeg === url.length ) { return false; }
+    if ( (
+        pretest.exactAllTrie > 0 ||
+        pretest.suffixAllTrie > 0
+    ) === false ) {
+        return false;
+    }
+    const hntrie = destHNTrieContainer.setNeedleRange(url, hostBeg, hostEnd);
+    if (
+        pretest.exactAllTrie > 0 &&
+        hntrie.matches(pretest.exactAllTrie) === 0
+    ) {
+        return true;
+    }
+    return (
+        pretest.suffixAllTrie > 0 &&
+        hntrie.matches(pretest.suffixAllTrie) > 0
+    );
+};
+
+const hostTrieMatchPath = (node, url, pathBeg) => {
+    if ( node.allPath && pathBeg !== url.length ) { return true; }
+    return prefixTrieMatchURL(node.pathTrie, url, pathBeg);
+};
+
+const hostTrieMatchExact = (root, url, hostBeg, hostEnd, pathBeg) => {
+    let node = root;
+    for ( let i = hostBeg; i < hostEnd; i++ ) {
+        node = node.next.get(url.charCodeAt(i));
+        if ( node === undefined ) { return false; }
+    }
+    return hostTrieMatchPath(node, url, pathBeg);
+};
+
+const hostTrieMatchSuffix = (root, url, hostBeg, hostEnd, pathBeg) => {
+    let node = root;
+    for ( let i = hostEnd - 1; i >= hostBeg; i-- ) {
+        node = node.next.get(url.charCodeAt(i));
+        if ( node === undefined ) { return false; }
+        if ( i === hostBeg || url.charCodeAt(i - 1) !== 0x2E /* . */ ) {
+            continue;
+        }
+        if ( hostTrieMatchPath(node, url, pathBeg) ) { return true; }
+    }
+    return false;
+};
+
+const literalFromRegexSource = (source, beg) => {
+    const out = [];
+    for ( let i = beg; i < source.length; ) {
+        if (
+            source.startsWith('.*?', i) ||
+            source.startsWith(restrSeparator, i)
+        ) {
+            return;
+        }
+        const c = source.charCodeAt(i);
+        if ( c === 0x5C /* \ */ ) {
+            if ( i === (source.length - 1) ) { return; }
+            out.push(source.charAt(i + 1));
+            i += 2;
+            continue;
+        }
+        if ( regexSourceIsUnsafeAtomChar(c) ) { return; }
+        out.push(source.charAt(i));
+        i += 1;
+    }
+    return out.join('');
+};
+
+const urlPatternSourceToMatchDetails = source => {
+    if ( source.startsWith('://') === false ) { return; }
+    let i = 3;
+    let suffix = false;
+    if ( source.startsWith('.*?\\.', i) ) {
+        suffix = true;
+        i += 5;
+    }
+    const host = [];
+    for (;;) {
+        if ( i === source.length ) { return; }
+        const c = source.charCodeAt(i);
+        if ( c === 0x2F /* / */ ) { break; }
+        if ( c === 0x5C /* \ */ ) {
+            if ( source.charCodeAt(i + 1) !== 0x2E /* . */ ) { return; }
+            host.push('.');
+            i += 2;
+            continue;
+        }
+        if (
+            c !== 0x25 /* % */ &&
+            c !== 0x2D /* - */ &&
+            c !== 0x5F /* _ */ &&
+            (c < 0x30 || c > 0x39) &&
+            (c < 0x61 || c > 0x7A)
+        ) {
+            return;
+        }
+        host.push(source.charAt(i));
+        i += 1;
+    }
+    const path = literalFromRegexSource(source, i);
+    if ( path === undefined || path.charCodeAt(0) !== 0x2F /* / */ ) {
+        return;
+    }
+    return { suffix, host: host.join(''), path };
+};
+
+const urlPartsAtScheme = (url, schemeEnd) => {
+    const hostBeg = schemeEnd + 3;
+    let hostEnd = url.indexOf('/', hostBeg);
+    if ( hostEnd === -1 ) {
+        hostEnd = url.length;
+    }
+    return { hostBeg, hostEnd, pathBeg: hostEnd };
+};
+
+const mergedRegexPretestFromSourceSet = sources => {
+    const out = {
+        exactAllTrie: 0,
+        suffixAllTrie: 0,
+        exactHostTrie: new HostTrieNode(),
+        suffixHostTrie: new HostTrieNode(),
+        regexes: [],
+        sourceLength: 0,
+        staticCount: 0,
+    };
+    const exactAllHostnames = [];
+    const suffixAllHostnames = [];
+    const regexSources = [];
+    for ( const source of sources ) {
+        const details = urlPatternSourceToMatchDetails(source);
+        if ( details === undefined ) {
+            regexSources.push(source);
+            continue;
+        }
+        out.staticCount += 1;
+        if ( details.path === '/' ) {
+            (details.suffix ? suffixAllHostnames : exactAllHostnames)
+                .push(details.host);
+        } else {
+            hostTrieAdd(
+                details.suffix ? out.suffixHostTrie : out.exactHostTrie,
+                details.host,
+                details.path,
+                details.suffix
+            );
+        }
+        if ( details.suffix === false ) { continue; }
+        regexSources.push(source);
+    }
+    out.exactAllTrie = hnTrieFromHostnames(exactAllHostnames);
+    out.suffixAllTrie = hnTrieFromHostnames(suffixAllHostnames);
+    const compiled = regexesFromSourceList(regexSources);
+    out.regexes = compiled.regexes;
+    out.sourceLength = compiled.sourceLength;
+    return out;
+};
+
+const mergedRegexPretestMatchHostPath = (
+    pretest,
+    url,
+    hostBeg,
+    hostEnd,
+    pathBeg
+) => {
+    return (
+        hnTrieMatchAll(pretest, url, hostBeg, hostEnd, pathBeg) ||
+        hostTrieMatchExact(pretest.exactHostTrie, url, hostBeg, hostEnd, pathBeg) ||
+        hostTrieMatchSuffix(pretest.suffixHostTrie, url, hostBeg, hostEnd, pathBeg)
+    );
+};
+
+const mergedRegexPretestMatchStatic = pretest => {
+    let pos = -1;
+    for (;;) {
+        pos = $requestURL.indexOf('://', pos + 1);
+        if ( pos === -1 ) { return false; }
+        const { hostBeg, hostEnd, pathBeg } = urlPartsAtScheme($requestURL, pos);
+        if (
+            mergedRegexPretestMatchHostPath(
+                pretest,
+                $requestURL,
+                hostBeg,
+                hostEnd,
+                pathBeg
+            )
+        ) {
+            return true;
+        }
+    }
+};
+
+const mergedRegexPretestMatch = pretest => {
+    if (
+        pretest.staticCount !== 0 &&
+        mergedRegexPretestMatchStatic(pretest)
+    ) {
+        return true;
+    }
+    for ( const re of pretest.regexes ) {
+        if ( re.test($requestURLRaw) ) { return true; }
+    }
+    return false;
+};
+
+const mergedRegexPretestDumpInfo = pretest => {
+    return [
+        `static=${pretest.staticCount}`,
+        `regex=${pretest.regexes.length}`,
+        `source=${pretest.sourceLength}`,
+    ].join(' ');
+};
+
+const mergedURLPatternSetTokenRe = /[%0-9A-Za-z]+/g;
+
+const tokenHashFromRegexSource = source => {
+    const pattern = tokenizableStrFromRegex(source);
+    mergedURLPatternSetTokenRe.lastIndex = 0;
+    let bestToken = '';
+    for (;;) {
+        const matches = mergedURLPatternSetTokenRe.exec(pattern);
+        if ( matches === null ) { break; }
+        const { 0: token, index } = matches;
+        if ( index === 0 || pattern.charAt(index - 1) === '\x01' ) {
+            continue;
+        }
+        const { lastIndex } = mergedURLPatternSetTokenRe;
+        if (
+            token.length < MAX_TOKEN_LENGTH && (
+                lastIndex === pattern.length ||
+                pattern.charAt(lastIndex) === '\x01'
+            )
+        ) {
+            continue;
+        }
+        if ( token.length > bestToken.length ) {
+            bestToken = token;
+        }
+    }
+    return bestToken !== ''
+        ? urlTokenizer.tokenHashFromString(bestToken.toLowerCase())
+        : EMPTY_TOKEN_HASH;
+};
+
+const tokenDetailsFromPattern = (pattern, tokenHash) => {
+    if ( (tokenHash & 0xF0000000) !== 0 ) { return; }
+    const leftTrim = /^\*+/.exec(pattern);
+    const indexOffset = leftTrim !== null ? leftTrim[0].length : 0;
+    mergedURLPatternSetTokenRe.lastIndex = 0;
+    for (;;) {
+        const matches = mergedURLPatternSetTokenRe.exec(pattern);
+        if ( matches === null ) { break; }
+        const token = matches[0];
+        if (
+            urlTokenizer.tokenHashFromString(token.toLowerCase()) !== tokenHash
+        ) {
+            continue;
+        }
+        if ( matches.index > 0 ) {
+            const c = pattern.charCodeAt(matches.index - 1);
+            if ( c === 0x2A /* * */ ) { continue; }
+        }
+        if ( token.length < MAX_TOKEN_LENGTH ) {
+            const { lastIndex } = mergedURLPatternSetTokenRe;
+            if ( lastIndex < pattern.length ) {
+                const c = pattern.charCodeAt(lastIndex);
+                if ( c === 0x2A /* * */ ) { continue; }
+            }
+        }
+        return {
+            token,
+            index: matches.index - indexOffset,
+        };
+    }
+};
+
+const regexSourceForSingleMerge = source => {
+    const match = /^\.\*\(([%0-9A-Za-z_-]+)\)\.\*$/.exec(source);
+    if ( match !== null ) { return match[1]; }
+    return source;
+};
+
+const mergedURLPatternSetFromEntries = entries => {
+    const out = {
+        exactAllTrie: 0,
+        suffixAllTrie: 0,
+        exactHostTrie: new HostTrieNode(),
+        suffixHostTrie: new HostTrieNode(),
+        singleRegexes: [],
+        regexByToken: new Map(),
+        regexCount: 0,
+        sourceLength: 0,
+        staticCount: 0,
+        patternCount: entries.length,
+        $pattern: '*',
+        $regex: '^',
+    };
+    const exactAllHostnames = [];
+    const suffixAllHostnames = [];
+    const singleRegexSources = [];
+    const regexSourcesByToken = new Map();
+    for ( const entry of entries ) {
+        const details = urlPatternSourceToMatchDetails(entry.source);
+        if ( details !== undefined ) {
+            out.staticCount += 1;
+            if ( details.path === '/' ) {
+                (details.suffix ? suffixAllHostnames : exactAllHostnames)
+                    .push(details.host);
+            } else {
+                hostTrieAdd(
+                    details.suffix ? out.suffixHostTrie : out.exactHostTrie,
+                    details.host,
+                    details.path,
+                    details.suffix
+                );
+            }
+            if ( details.suffix === false ) { continue; }
+        }
+        if ( entry.singleSource !== undefined ) {
+            singleRegexSources.push(entry.singleSource);
+            continue;
+        }
+        let sources = regexSourcesByToken.get(entry.tokenHash);
+        if ( sources === undefined ) {
+            sources = [];
+            regexSourcesByToken.set(entry.tokenHash, sources);
+        }
+        sources.push(entry.source);
+    }
+    out.exactAllTrie = hnTrieFromHostnames(exactAllHostnames);
+    out.suffixAllTrie = hnTrieFromHostnames(suffixAllHostnames);
+    if ( singleRegexSources.length !== 0 ) {
+        const compiled = regexesFromSourceList(singleRegexSources);
+        out.singleRegexes = compiled.regexes;
+        out.regexCount += compiled.regexes.length;
+        out.sourceLength += compiled.sourceLength;
+    }
+    for ( const [ tokenHash, sources ] of regexSourcesByToken ) {
+        const compiled = regexesFromSourceList(sources);
+        out.regexByToken.set(tokenHash, compiled.regexes);
+        out.regexCount += compiled.regexes.length;
+        out.sourceLength += compiled.sourceLength;
+    }
+    return out;
+};
+
+const mergedURLPatternSetSeenTokens = new Set();
+
+const mergedURLPatternSetMatchRegexes = (regexes, url) => {
+    if ( regexes === undefined ) { return false; }
+    for ( const re of regexes ) {
+        if ( re.test(url) ) { return true; }
+    }
+    return false;
+};
+
+const mergedURLPatternSetMatch = patternSet => {
+    if (
+        patternSet.staticCount !== 0 &&
+        mergedRegexPretestMatchStatic(patternSet)
+    ) {
+        patternSet.$pattern = '*';
+        patternSet.$regex = '^';
+        return true;
+    }
+    if ( mergedURLPatternSetMatchRegexes(patternSet.singleRegexes, $requestURLRaw) ) {
+        patternSet.$pattern = '*';
+        patternSet.$regex = '^';
+        return true;
+    }
+    const seen = mergedURLPatternSetSeenTokens;
+    seen.clear();
+    const tokenHashes = urlTokenizer.getTokens();
+    let i = 0;
+    for (;;) {
+        const tokenHash = tokenHashes[i];
+        if ( tokenHash === INVALID_TOKEN_HASH ) { return false; }
+        if (
+            seen.has(tokenHash) === false &&
+            mergedURLPatternSetMatchRegexes(
+                patternSet.regexByToken.get(tokenHash),
+                $requestURLRaw
+            )
+        ) {
+            patternSet.$pattern = '*';
+            patternSet.$regex = '^';
+            return true;
+        }
+        seen.add(tokenHash);
+        i += 2;
+    }
+};
+
+const mergedURLPatternSetDumpInfo = patternSet => {
+    return [
+        `patterns=${patternSet.patternCount}`,
+        `static=${patternSet.staticCount}`,
+        `single=${patternSet.singleRegexes.length}`,
+        `tokens=${patternSet.regexByToken.size}`,
+        `regex=${patternSet.regexCount}`,
+        `source=${patternSet.sourceLength}`,
+    ].join(' ');
+};
 
 /******************************************************************************/
 
@@ -2799,6 +3589,31 @@ class FilterBucket extends FilterCollection {
         filterData[idata+2] -= 1;
     }
 
+    static removeIf(idata, fn) {
+        const isrccollection = filterData[idata+1];
+        let isrcseq = filterData[isrccollection+1];
+        let iprev = 0;
+        let removed = 0;
+        for (;;) {
+            const iunit = filterData[isrcseq+0];
+            const inext = filterData[isrcseq+1];
+            if ( fn(iunit) ) {
+                if ( iprev !== 0 ) {
+                    filterData[iprev+1] = inext;
+                } else {
+                    filterData[isrccollection+1] = inext;
+                }
+                filterData[idata+2] -= 1;
+                removed += 1;
+            } else {
+                iprev = isrcseq;
+            }
+            if ( inext === 0 ) { break; }
+            isrcseq = inext;
+        }
+        return removed;
+    }
+
     static create() {
         const idata = filterDataAllocLen(4);
         filterData[idata+0] = FilterBucket.fid;             // fid
@@ -2895,6 +3710,7 @@ class FilterBucket extends FilterCollection {
             candidates.push(iunit);
         });
         if ( candidates.length < min ) { return 0; }
+        const candidateSet = new Set(candidates);
         const idesbucket = FilterBucket.create();
         const idescollection = filterData[idesbucket+1];
         let coalesced;
@@ -2903,7 +3719,7 @@ class FilterBucket extends FilterCollection {
         for (;;) {
             const iunit = filterData[isrcseq+0];
             const inext = filterData[isrcseq+1];
-            if ( candidates.includes(iunit) ) {
+            if ( candidateSet.has(iunit) ) {
                 coalesced = fc.coalesce(iunit, coalesced);
                 // move the sequence slot to new bucket
                 filterData[isrcseq+1] = filterData[idescollection+1];
@@ -3016,7 +3832,7 @@ registerFilterClass(FilterBucketIfOriginHits);
 
 class FilterBucketIfRegexHits extends FilterBucketIf {
     static preTest(idata) {
-        return filterRefs[filterData[idata+2]].test($requestURLRaw);
+        return mergedRegexPretestMatch(filterRefs[filterData[idata+2]]);
     }
 
     static canCoalesce(iunit) {
@@ -3035,16 +3851,15 @@ class FilterBucketIfRegexHits extends FilterBucketIf {
     }
 
     static create(coalesced, ibucket) {
-        const reString = Array.from(coalesced).join('|');
         return super.create(
             FilterBucketIfRegexHits.fid,
             ibucket,
-            filterRefAdd(new RegExp(reString, 'i'))
+            filterRefAdd(mergedRegexPretestFromSourceSet(coalesced))
         );
     }
 
     static dumpInfo(idata) {
-        return filterRefs[filterData[idata+2]].source;
+        return mergedRegexPretestDumpInfo(filterRefs[filterData[idata+2]]);
     }
 }
 
@@ -3337,6 +4152,46 @@ class FilterMessage {
 }
 
 registerFilterClass(FilterMessage);
+
+/******************************************************************************/
+
+class FilterURLPatternSet {
+    static getCount(idata) {
+        return filterRefs[filterData[idata+1]].patternCount;
+    }
+
+    static match(idata) {
+        return mergedURLPatternSetMatch(filterRefs[filterData[idata+1]]);
+    }
+
+    static create(entries) {
+        const idata = filterDataAllocLen(2);
+        filterData[idata+0] = FilterURLPatternSet.fid;
+        filterData[idata+1] = filterRefAdd(
+            mergedURLPatternSetFromEntries(entries)
+        );
+        return idata;
+    }
+
+    static logData(idata, details) {
+        const refs = filterRefs[filterData[idata+1]];
+        details.pattern.push(refs.$pattern);
+        details.regex.push(refs.$regex);
+    }
+
+    static addKnownTokens(idata) {
+        const refs = filterRefs[filterData[idata+1]];
+        for ( const tokenHash of refs.regexByToken.keys() ) {
+            urlTokenizer.addKnownToken(tokenHash);
+        }
+    }
+
+    static dumpInfo(idata) {
+        return mergedURLPatternSetDumpInfo(filterRefs[filterData[idata+1]]);
+    }
+}
+
+registerFilterClass(FilterURLPatternSet);
 
 /******************************************************************************/
 /******************************************************************************/
@@ -4473,7 +5328,7 @@ FilterCompiler.prototype.FILTER_UNSUPPORTED = 2;
 
 const StaticNetFilteringEngine = function() {
     this.compilerVersion = '10';
-    this.selfieVersion = '10';
+    this.selfieVersion = '11';
 
     this.MAX_TOKEN_LENGTH = MAX_TOKEN_LENGTH;
     this.optimizeTaskId = undefined;
@@ -5120,6 +5975,131 @@ StaticNetFilteringEngine.prototype.addFilterUnit = function(
 
 /******************************************************************************/
 
+const urlPatternSetMinEntries = 4096;
+const urlPatternSetMinStaticEntries = 1024;
+
+const urlPatternSetEntryFromUnit = (iunit, tokenHash) => {
+    const fc = filterGetClass(iunit);
+    if ( fc.isPatternPlain === true ) {
+        const pattern = bidiTrie.extractString(
+            filterData[iunit+1],
+            filterData[iunit+2]
+        );
+        const source = restrFromPlainPattern(pattern);
+        return {
+            iunit,
+            tokenHash,
+            source,
+            singleSource: (tokenHash & 0xF0000000) === 0
+                ? restrFromPlainPatternWithTokenBounds(
+                    pattern,
+                    filterData[iunit+3]
+                )
+                : undefined,
+            static: urlPatternSourceToMatchDetails(source) !== undefined,
+        };
+    }
+    if ( fc === FilterRegex && filterData[iunit+3] === 0 ) {
+        const source = FilterRegex.getRegexPattern(iunit);
+        const singleSource = regexSourceForSingleMerge(source);
+        return {
+            iunit,
+            tokenHash: tokenHashFromRegexSource(source) || tokenHash,
+            source,
+            singleSource,
+            static: false,
+        };
+    }
+    if ( fc !== FilterPatternGeneric ) { return; }
+    const pattern = bidiTrie.extractString(
+        filterData[iunit+1],
+        filterData[iunit+2]
+    );
+    const anchor = filterData[iunit+3];
+    const source = restrFromGenericPattern(pattern, anchor);
+    const tokenDetails = tokenDetailsFromPattern(pattern, tokenHash);
+    return {
+        iunit,
+        tokenHash,
+        source,
+        singleSource: tokenDetails !== undefined
+            ? restrFromGenericPatternWithTokenBounds(pattern, anchor, tokenDetails)
+            : undefined,
+        static: urlPatternSourceToMatchDetails(source) !== undefined,
+    };
+};
+
+StaticNetFilteringEngine.prototype.optimizeURLPatternSets = function() {
+    let optimized = false;
+    for ( const [ bits, bucket ] of this.bitsToBucket ) {
+        const entries = [];
+        for ( const [ tokenHash, iunit ] of bucket ) {
+            const fc = filterGetClass(iunit);
+            if (
+                fc === FilterPatternGeneric ||
+                fc === FilterRegex ||
+                fc.isPatternPlain === true
+            ) {
+                const entry = urlPatternSetEntryFromUnit(iunit, tokenHash);
+                if ( entry !== undefined ) { entries.push(entry); }
+                continue;
+            }
+            if ( fc !== FilterBucket ) { continue; }
+            FilterBucket.forEach(iunit, unit => {
+                const entry = urlPatternSetEntryFromUnit(unit, tokenHash);
+                if ( entry !== undefined ) { entries.push(entry); }
+            });
+        }
+        if ( entries.length < urlPatternSetMinEntries ) { continue; }
+        if (
+            entries.reduce((n, entry) => n + (entry.static ? 1 : 0), 0) <
+            urlPatternSetMinStaticEntries
+        ) {
+            continue;
+        }
+        const units = new Set(entries.map(entry => entry.iunit));
+        for ( const [ tokenHash, iunit ] of Array.from(bucket) ) {
+            const fc = filterGetClass(iunit);
+            if (
+                fc === FilterPatternGeneric ||
+                fc === FilterRegex ||
+                fc.isPatternPlain === true
+            ) {
+                if ( units.has(iunit) ) { bucket.delete(tokenHash); }
+                continue;
+            }
+            if ( fc !== FilterBucket ) { continue; }
+            FilterBucket.removeIf(iunit, unit => units.has(unit));
+            if ( FilterBucket.getCount(iunit) === 0 ) {
+                bucket.delete(tokenHash);
+            }
+        }
+        this.addFilterUnit(bits, ANY_TOKEN_HASH, FilterURLPatternSet.create(entries));
+        optimized = true;
+    }
+    return optimized;
+};
+
+StaticNetFilteringEngine.prototype.rebuildKnownTokens = function() {
+    urlTokenizer.resetKnownTokens();
+    const addKnownTokensFromUnit = iunit => {
+        const fc = filterGetClass(iunit);
+        if ( fc.addKnownTokens !== undefined ) {
+            fc.addKnownTokens(iunit);
+        }
+        if ( fc !== FilterBucket ) { return; }
+        FilterBucket.forEach(iunit, addKnownTokensFromUnit);
+    };
+    for ( const bucket of this.bitsToBucket.values() ) {
+        for ( const [ tokenHash, iunit ] of bucket ) {
+            urlTokenizer.addKnownToken(tokenHash);
+            addKnownTokensFromUnit(iunit);
+        }
+    }
+};
+
+/******************************************************************************/
+
 StaticNetFilteringEngine.prototype.optimize = function(throttle = 0) {
     if ( this.optimizeTaskId !== undefined ) {
         dropTask(this.optimizeTaskId);
@@ -5133,21 +6113,24 @@ StaticNetFilteringEngine.prototype.optimize = function(throttle = 0) {
         }, 1000);
     };
 
+    if ( this.optimizeURLPatternSets() ) {
+        this.rebuildKnownTokens();
+    }
+
     const t0 = Date.now();
     while ( this.unitsToOptimize.length !== 0 ) {
         const { bits, tokenHash } = this.unitsToOptimize.pop();
         const bucket = this.bitsToBucket.get(bits);
+        if ( bucket === undefined ) { continue; }
         const iunit = bucket.get(tokenHash);
+        if ( iunit === undefined ) { continue; }
         const fc = filterGetClass(iunit);
         switch ( fc ) {
         case FilterHostnameDict:
             FilterHostnameDict.optimize(iunit);
             break;
         case FilterBucket: {
-            const optimizeBits =
-                (tokenHash === NO_TOKEN_HASH) || (bits & MODIFY_REALMS) !== 0
-                    ? 0b10
-                    : 0b01;
+            const optimizeBits = 0b11;
             const inewunit = FilterBucket.optimize(iunit, optimizeBits);
             if ( inewunit !== 0 ) {
                 bucket.set(tokenHash, inewunit);
